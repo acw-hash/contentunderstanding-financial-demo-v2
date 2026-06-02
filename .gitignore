@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.crt
+*.cer
+
+# OS/editor
+.DS_Store
+Thumbs.db
+.vscode/
+
+# Build/test artifacts
+.pytest_cache/
+.mypy_cache/
+coverage.xml
+htmlcov/
+
+# Local output folders you may not want in git
+results/
