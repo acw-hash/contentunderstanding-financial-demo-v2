@@ -11,7 +11,7 @@ It does four things:
 
 ## Why this sample is simple
 
-- It uses the REST API directly instead of a higher-level SDK.
+- It uses the official Python SDK with minimal abstractions.
 - It keeps everything in one file so the request/response flow is easy to inspect.
 - It does not hide analyzer behavior behind extra abstractions.
 
@@ -31,7 +31,7 @@ Examples:
 
 ## Setup
 
-Create and activate a virtual environment, then install the single dependency:
+Create and activate a virtual environment, then install the dependencies:
 
 ```powershell
 python -m venv .venv

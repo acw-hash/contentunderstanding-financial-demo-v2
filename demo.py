@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import mimetypes
 import os
@@ -12,12 +11,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import requests
+from azure.ai.contentunderstanding import ContentUnderstandingClient
+from azure.core.exceptions import HttpResponseError
 from azure.identity import DefaultAzureCredential
 
 
 API_VERSION = "2025-11-01"
-COGNITIVE_SCOPE = "https://cognitiveservices.azure.com/.default"
 ROOT_DIR = Path(__file__).resolve().parent
 DATA_DIR = ROOT_DIR / "data"
 RESULTS_DIR = ROOT_DIR / "results"
@@ -138,17 +137,6 @@ def require_env(name: str) -> str:
     raise SystemExit(f"Missing environment variable: {name}")
 
 
-def build_headers(access_token: str) -> dict[str, str]:
-    return {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json",
-    }
-
-
-def get_access_token(credential: DefaultAzureCredential) -> str:
-    return credential.get_token(COGNITIVE_SCOPE).token
-
-
 def normalize_model_name(value: str) -> str:
     return "-".join(value.strip().split())
 
@@ -206,59 +194,73 @@ def detect_mime_type(file_path: Path) -> str:
     return mime_type or "application/octet-stream"
 
 
-def get_json(session: requests.Session, url: str, headers: dict[str, str]) -> dict[str, Any]:
-    response = session.get(url, headers=headers, timeout=60)
-    raise_for_status(response)
-    return response.json()
+def _to_dict(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    as_dict = getattr(value, "as_dict", None)
+    if callable(as_dict):
+        return as_dict()
+    return {}
+
+
+def _get_error_payload(error: HttpResponseError) -> dict[str, Any] | None:
+    response = getattr(error, "response", None)
+    if response is None:
+        return None
+
+    try:
+        payload = response.json()
+        if isinstance(payload, dict):
+            return payload
+    except Exception:
+        return None
+    return None
+
+
+def _message_from_http_error(error: HttpResponseError, fallback: str) -> str:
+    payload = _get_error_payload(error)
+    if payload:
+        message = payload.get("error", {}).get("message") or json.dumps(payload)
+        if str(message).strip().lower() in {"invalid request.", "invalid request"}:
+            return json.dumps(payload)
+        return str(message)
+    if str(error).strip():
+        return str(error)
+    return fallback
 
 
 def get_analyzer(
-    session: requests.Session,
-    endpoint: str,
-    credential: DefaultAzureCredential,
+    client: ContentUnderstandingClient,
     analyzer_id: str,
 ) -> dict[str, Any]:
-    url = f"{endpoint}/contentunderstanding/analyzers/{analyzer_id}?api-version={API_VERSION}"
-    return get_json(session, url, build_headers(get_access_token(credential)))
+    analyzer = client.get_analyzer(analyzer_id=analyzer_id)
+    return _to_dict(analyzer)
 
 
 def get_defaults(
-    session: requests.Session,
-    endpoint: str,
-    credential: DefaultAzureCredential,
+    client: ContentUnderstandingClient,
 ) -> dict[str, Any]:
-    url = f"{endpoint}/contentunderstanding/defaults?api-version={API_VERSION}"
-    return get_json(session, url, build_headers(get_access_token(credential)))
+    defaults = client.get_defaults()
+    return _to_dict(defaults)
 
 
 def ensure_model_defaults(
-    session: requests.Session,
-    endpoint: str,
-    credential: DefaultAzureCredential,
+    client: ContentUnderstandingClient,
     completion_model: str,
     embedding_model: str | None,
     require_prebuilt_analyzer_embedding: bool = False,
     require_prebuilt_analyzer_completion_mini: bool = False,
 ) -> None:
-    request_url = f"{endpoint}/contentunderstanding/defaults?api-version={API_VERSION}"
-    get_response = session.get(
-        request_url,
-        headers=build_headers(get_access_token(credential)),
-        timeout=60,
-    )
-
     current: dict[str, str] = {}
-    if get_response.ok:
-        defaults = get_response.json()
-        current = defaults.get("modelDeployments") or {}
-    else:
-        try:
-            payload = get_response.json()
-            inner_error = payload.get("error", {}).get("innererror", {})
-            if inner_error.get("code") != "DefaultsNotSet":
-                raise_for_status(get_response)
-        except ValueError:
-            raise_for_status(get_response)
+    try:
+        defaults = client.get_defaults()
+        current = dict(defaults.model_deployments or {})
+    except HttpResponseError as error:
+        payload = _get_error_payload(error) or {}
+        inner_error = payload.get("error", {}).get("innererror", {})
+        if inner_error.get("code") != "DefaultsNotSet":
+            message = _message_from_http_error(error, "Failed to retrieve defaults.")
+            raise SystemExit(message) from error
 
     desired = {completion_model: completion_model}
     if require_prebuilt_analyzer_completion_mini:
@@ -276,16 +278,12 @@ def ensure_model_defaults(
     if not to_update:
         return
 
-    headers = build_headers(get_access_token(credential))
-    headers["Content-Type"] = "application/merge-patch+json"
+    try:
+        client.update_defaults(model_deployments=to_update)
+    except HttpResponseError as error:
+        message = _message_from_http_error(error, "Failed to update defaults.")
+        raise SystemExit(message) from error
 
-    response = session.patch(
-        request_url,
-        headers=headers,
-        json={"modelDeployments": to_update},
-        timeout=120,
-    )
-    raise_for_status(response)
     print("Updated Content Understanding defaults for model deployments.")
 
 
@@ -387,9 +385,7 @@ def build_layout_figure_analyzer_definition() -> dict[str, Any]:
 
 
 def ensure_finance_analyzer(
-    session: requests.Session,
-    endpoint: str,
-    credential: DefaultAzureCredential,
+    client: ContentUnderstandingClient,
     analyzer_id: str,
     completion_model: str,
     embedding_model: str,
@@ -409,42 +405,33 @@ def ensure_finance_analyzer(
         raise SystemExit("Completion model cannot be empty for --ensure-finance-analyzer.")
 
     ensure_model_defaults(
-        session=session,
-        endpoint=endpoint,
-        credential=credential,
+        client=client,
         completion_model=completion_model,
         embedding_model=embedding_model,
         require_prebuilt_analyzer_embedding=True,
         require_prebuilt_analyzer_completion_mini=True,
     )
 
-    request_url = f"{endpoint}/contentunderstanding/analyzers/{analyzer_id}?api-version={API_VERSION}"
     definition = build_finance_analyzer_definition(completion_model, embedding_model)
-
-    response = session.put(
-        request_url,
-        headers=build_headers(get_access_token(credential)),
-        json=definition,
-        timeout=120,
-    )
-    raise_for_status(response)
-
-    operation_location = response.headers.get("Operation-Location")
-    if operation_location:
+    try:
+        poller = client.begin_create_analyzer(
+            analyzer_id=analyzer_id,
+            resource=definition,
+            allow_replace=True,
+        )
         poll_long_running_operation(
-            session=session,
-            credential=credential,
-            operation_location=operation_location,
+            poller=poller,
             poll_seconds=poll_seconds,
             timeout_seconds=timeout_seconds,
             operation_name="analyzer create/update",
         )
+    except HttpResponseError as error:
+        message = _message_from_http_error(error, "Failed to create/update analyzer.")
+        raise SystemExit(message) from error
 
 
 def ensure_layout_figure_analyzer(
-    session: requests.Session,
-    endpoint: str,
-    credential: DefaultAzureCredential,
+    client: ContentUnderstandingClient,
     analyzer_id: str,
     completion_model: str,
     embedding_model: str,
@@ -465,36 +452,29 @@ def ensure_layout_figure_analyzer(
 
     # Figure descriptions can require model defaults on some resources.
     ensure_model_defaults(
-        session=session,
-        endpoint=endpoint,
-        credential=credential,
+        client=client,
         completion_model=completion_model,
         embedding_model=embedding_model,
         require_prebuilt_analyzer_embedding=True,
         require_prebuilt_analyzer_completion_mini=True,
     )
 
-    request_url = f"{endpoint}/contentunderstanding/analyzers/{analyzer_id}?api-version={API_VERSION}"
     definition = build_layout_figure_analyzer_definition()
-
-    response = session.put(
-        request_url,
-        headers=build_headers(get_access_token(credential)),
-        json=definition,
-        timeout=120,
-    )
-    raise_for_status(response)
-
-    operation_location = response.headers.get("Operation-Location")
-    if operation_location:
+    try:
+        poller = client.begin_create_analyzer(
+            analyzer_id=analyzer_id,
+            resource=definition,
+            allow_replace=True,
+        )
         poll_long_running_operation(
-            session=session,
-            credential=credential,
-            operation_location=operation_location,
+            poller=poller,
             poll_seconds=poll_seconds,
             timeout_seconds=timeout_seconds,
             operation_name="analyzer create/update",
         )
+    except HttpResponseError as error:
+        message = _message_from_http_error(error, "Failed to create/update analyzer.")
+        raise SystemExit(message) from error
 
 
 def verify_figure_setting(analyzer: dict[str, Any], requested_setting: str) -> None:
@@ -502,14 +482,17 @@ def verify_figure_setting(analyzer: dict[str, Any], requested_setting: str) -> N
         return
 
     desired = requested_setting == "on"
-    current = analyzer.get("config", {}).get("enableFigureAnalysis")
+    config = analyzer.get("config") or {}
+    current = config.get("enableFigureAnalysis")
+    if current is None:
+        current = config.get("enable_figure_analysis")
     if current is None:
         raise SystemExit(
             "The analyzer definition does not expose config.enableFigureAnalysis. "
             "Use --figures keep or choose an analyzer that declares that setting."
         )
     if bool(current) != desired:
-        analyzer_id = analyzer.get("analyzerId", "<unknown>")
+        analyzer_id = analyzer.get("analyzerId") or analyzer.get("analyzer_id") or "<unknown>"
         raise SystemExit(
             "Requested --figures setting does not match the analyzer configuration. "
             f"Analyzer '{analyzer_id}' has enableFigureAnalysis={current}. "
@@ -519,99 +502,80 @@ def verify_figure_setting(analyzer: dict[str, Any], requested_setting: str) -> N
 
 
 def submit_analyze(
-    session: requests.Session,
-    endpoint: str,
-    credential: DefaultAzureCredential,
+    client: ContentUnderstandingClient,
     analyzer_id: str,
     file_path: Path,
     processing_location: str,
-) -> str:
-    request_url = (
-        f"{endpoint}/contentunderstanding/analyzers/{analyzer_id}:analyze"
-        f"?api-version={API_VERSION}&processingLocation={processing_location}"
-    )
-    payload = {
-        "inputs": [
-            {
-                "name": file_path.name,
-                "mimeType": detect_mime_type(file_path),
-                "data": base64.b64encode(file_path.read_bytes()).decode("ascii"),
-            }
-        ]
-    }
-    response = session.post(
-        request_url,
-        headers=build_headers(get_access_token(credential)),
-        json=payload,
-        timeout=120,
-    )
-    raise_for_status(response)
-
-    operation_location = response.headers.get("Operation-Location")
-    if not operation_location:
-        raise SystemExit("Analyze call succeeded but did not return Operation-Location.")
-    return operation_location
+) -> Any:
+    try:
+        return client.begin_analyze_binary(
+            analyzer_id=analyzer_id,
+            binary_input=file_path.read_bytes(),
+            content_type=detect_mime_type(file_path),
+            processing_location=processing_location,
+        )
+    except HttpResponseError as error:
+        message = _message_from_http_error(error, "Analyze call failed.")
+        raise SystemExit(message) from error
 
 
 def poll_result(
-    session: requests.Session,
-    credential: DefaultAzureCredential,
-    operation_location: str,
+    poller: Any,
     poll_seconds: float,
     timeout_seconds: int,
 ) -> dict[str, Any]:
     deadline = time.time() + timeout_seconds
 
-    while time.time() < deadline:
-        result = get_json(
-            session,
-            operation_location,
-            build_headers(get_access_token(credential)),
-        )
-        status = result.get("status")
+    while time.time() < deadline and not poller.done():
+        status = poller.status()
         print(f"Status: {status}")
-        if status == "Succeeded":
-            return result
-        if status in {"Failed", "Canceled"}:
-            error = result.get("error") or {}
-            message = error.get("message", "The analyze operation failed.")
-            if str(message).strip().lower() in {"invalid request.", "invalid request"}:
-                message = f"{message} Full error: {json.dumps(error)}"
-            raise SystemExit(message)
         time.sleep(poll_seconds)
 
-    raise SystemExit(f"Timed out after {timeout_seconds} seconds waiting for analysis.")
+    if not poller.done():
+        raise SystemExit(f"Timed out after {timeout_seconds} seconds waiting for analysis.")
+
+    final_status = poller.status()
+    print(f"Status: {final_status}")
+    try:
+        result = poller.result()
+    except HttpResponseError as error:
+        message = _message_from_http_error(error, "The analyze operation failed.")
+        if str(message).strip().lower() in {"invalid request.", "invalid request"}:
+            payload = _get_error_payload(error)
+            if payload:
+                message = f"{message} Full error: {json.dumps(payload.get('error') or payload)}"
+        raise SystemExit(message) from error
+    return _to_dict(result)
 
 
 def poll_long_running_operation(
-    session: requests.Session,
-    credential: DefaultAzureCredential,
-    operation_location: str,
+    poller: Any,
     poll_seconds: float,
     timeout_seconds: int,
     operation_name: str,
 ) -> dict[str, Any]:
     deadline = time.time() + timeout_seconds
 
-    while time.time() < deadline:
-        result = get_json(
-            session,
-            operation_location,
-            build_headers(get_access_token(credential)),
-        )
-        status = str(result.get("status", "")).lower()
+    while time.time() < deadline and not poller.done():
+        status = str(poller.status()).lower()
         print(f"{operation_name} status: {status}")
-        if status == "succeeded":
-            return result
-        if status in {"failed", "canceled"}:
-            error = result.get("error") or {}
-            message = error.get("message", f"The {operation_name} failed.")
-            if str(message).strip().lower() in {"invalid request.", "invalid request"}:
-                message = f"{message} Full error: {json.dumps(error)}"
-            raise SystemExit(message)
         time.sleep(poll_seconds)
 
-    raise SystemExit(f"Timed out after {timeout_seconds} seconds waiting for {operation_name}.")
+    if not poller.done():
+        raise SystemExit(f"Timed out after {timeout_seconds} seconds waiting for {operation_name}.")
+
+    status = str(poller.status()).lower()
+    print(f"{operation_name} status: {status}")
+    try:
+        result = poller.result()
+    except HttpResponseError as error:
+        message = _message_from_http_error(error, f"The {operation_name} failed.")
+        if str(message).strip().lower() in {"invalid request.", "invalid request"}:
+            payload = _get_error_payload(error)
+            if payload:
+                message = f"{message} Full error: {json.dumps(payload.get('error') or payload)}"
+        raise SystemExit(message) from error
+    return _to_dict(result)
 
 
 def write_outputs(file_path: Path, analyzer_id: str, result: dict[str, Any]) -> list[Path]:
@@ -627,6 +591,8 @@ def write_outputs(file_path: Path, analyzer_id: str, result: dict[str, Any]) -> 
     written = [json_path]
     markdown_blocks = []
     contents = result.get("result", {}).get("contents", [])
+    if not contents:
+        contents = result.get("contents", [])
     for index, content in enumerate(contents, start=1):
         markdown = content.get("markdown")
         if not markdown:
@@ -639,21 +605,6 @@ def write_outputs(file_path: Path, analyzer_id: str, result: dict[str, Any]) -> 
         written.append(markdown_path)
 
     return written
-
-
-def raise_for_status(response: requests.Response) -> None:
-    if response.ok:
-        return
-    try:
-        payload = response.json()
-        error = payload.get("error", {})
-        message = error.get("message") or json.dumps(payload)
-        if str(message).strip().lower() in {"invalid request.", "invalid request"}:
-            message = json.dumps(payload)
-    except ValueError:
-        message = response.text.strip() or f"HTTP {response.status_code}"
-    raise SystemExit(f"Request failed ({response.status_code}): {message}")
-
 
 def main() -> int:
     args = parse_args()
@@ -668,7 +619,7 @@ def main() -> int:
     if analyzer_id != args.analyzer:
         print(f"Normalized analyzer ID from '{args.analyzer}' to '{analyzer_id}'")
 
-    with requests.Session() as session:
+    with ContentUnderstandingClient(endpoint=endpoint, credential=credential, api_version=API_VERSION) as client:
         if args.ensure_finance_analyzer and args.ensure_layout_figure_analyzer:
             raise SystemExit(
                 "Use only one bootstrap flag at a time: "
@@ -682,9 +633,7 @@ def main() -> int:
                 f"and embedding='{args.embedding_model}'"
             )
             ensure_finance_analyzer(
-                session=session,
-                endpoint=endpoint,
-                credential=credential,
+                client=client,
                 analyzer_id=analyzer_id,
                 completion_model=args.completion_model,
                 embedding_model=args.embedding_model,
@@ -698,9 +647,7 @@ def main() -> int:
                 f"and embedding='{args.embedding_model}'"
             )
             ensure_layout_figure_analyzer(
-                session=session,
-                endpoint=endpoint,
-                credential=credential,
+                client=client,
                 analyzer_id=analyzer_id,
                 completion_model=args.completion_model,
                 embedding_model=args.embedding_model,
@@ -710,22 +657,18 @@ def main() -> int:
 
         if analyzer_id == "prebuilt-documentSearch":
             ensure_model_defaults(
-                session=session,
-                endpoint=endpoint,
-                credential=credential,
+                client=client,
                 completion_model=args.completion_model,
                 embedding_model=args.embedding_model,
                 require_prebuilt_analyzer_embedding=True,
                 require_prebuilt_analyzer_completion_mini=True,
             )
 
-        analyzer = get_analyzer(session, endpoint, credential, analyzer_id)
+        analyzer = get_analyzer(client, analyzer_id)
         verify_figure_setting(analyzer, args.figures)
 
-        operation_location = submit_analyze(
-            session=session,
-            endpoint=endpoint,
-            credential=credential,
+        poller = submit_analyze(
+            client=client,
             analyzer_id=analyzer_id,
             file_path=input_file,
             processing_location=args.processing_location,
@@ -733,9 +676,7 @@ def main() -> int:
         print("Analyze request accepted.")
 
         result = poll_result(
-            session=session,
-            credential=credential,
-            operation_location=operation_location,
+            poller=poller,
             poll_seconds=args.poll_seconds,
             timeout_seconds=args.timeout_seconds,
         )
@@ -746,6 +687,8 @@ def main() -> int:
         print(f"  {output}")
 
     contents = result.get("result", {}).get("contents", [])
+    if not contents:
+        contents = result.get("contents", [])
     figure_count = sum(len(item.get("figures", [])) for item in contents)
     field_names = sorted(
         {
