@@ -21,6 +21,7 @@ ROOT_DIR = Path(__file__).resolve().parent
 DATA_DIR = ROOT_DIR / "data"
 RESULTS_DIR = ROOT_DIR / "results"
 DEFAULT_FINANCE_ANALYZER_ID = "finance_semantic_v1"
+DEFAULT_FINANCE_V3_ANALYZER_ID = "finance_semantic_v3"
 DEFAULT_LAYOUT_FIGURE_ANALYZER_ID = "layout_figures_v1"
 DEFAULT_COMPLETION_MODEL = "gpt-5.2"
 DEFAULT_EMBEDDING_MODEL = "text-embedding-3-small"
@@ -55,7 +56,24 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "file",
+        nargs="?",
         help="File name or path under ./data, for example 'JPM Q1 2024.pdf'.",
+    )
+    parser.add_argument(
+        "--list-analyzers",
+        action="store_true",
+        help=(
+            "List custom analyzers in the Content Understanding resource and "
+            "show base analyzer, model mappings, and customizations."
+        ),
+    )
+    parser.add_argument(
+        "--include-prebuilt",
+        action="store_true",
+        help=(
+            "When used with --list-analyzers, include prebuilt analyzers in "
+            "the output."
+        ),
     )
     parser.add_argument(
         "--analyzer",
@@ -98,6 +116,15 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Create or update a semantic finance custom analyzer before analyzing. "
             "The analyzer ID comes from --analyzer."
+        ),
+    )
+    parser.add_argument(
+        "--ensure-finance-v3-analyzer",
+        action="store_true",
+        help=(
+            "Create or update a weekly-market finance custom analyzer with an "
+            "expanded schema. If --analyzer is not set, defaults to "
+            f"{DEFAULT_FINANCE_V3_ANALYZER_ID}."
         ),
     )
     parser.add_argument(
@@ -384,6 +411,100 @@ def build_layout_figure_analyzer_definition() -> dict[str, Any]:
     }
 
 
+def build_finance_v3_analyzer_definition(
+    completion_model: str,
+    embedding_model: str | None,
+) -> dict[str, Any]:
+    models: dict[str, str] = {"completion": completion_model}
+    if embedding_model:
+        models["embedding"] = embedding_model
+
+    return {
+        "description": (
+            "Weekly market recap extraction with semantic summary, themes, "
+            "and chart-focused metadata."
+        ),
+        "baseAnalyzerId": "prebuilt-document",
+        "models": models,
+        "config": {
+            "returnDetails": True,
+            "estimateFieldSourceAndConfidence": True,
+            "tableFormat": "html",
+            "enableFigureAnalysis": True,
+            "enableFigureDescription": True,
+            "chartFormat": "chartJs",
+        },
+        "fieldSchema": {
+            "fields": {
+                "DocumentType": {
+                    "type": "string",
+                    "method": "generate",
+                    "description": "Classify the document type.",
+                },
+                "ReportTitle": {
+                    "type": "string",
+                    "method": "extract",
+                    "description": "Main report title from the first page.",
+                },
+                "Publisher": {
+                    "type": "string",
+                    "method": "extract",
+                    "description": "Publishing organization or issuer.",
+                },
+                "Region": {
+                    "type": "string",
+                    "method": "extract",
+                    "description": "Primary regional market focus (for example U.S.).",
+                },
+                "DocumentDate": {
+                    "type": "date",
+                    "method": "extract",
+                    "description": "As-of date shown in the report header.",
+                },
+                "WeekInReviewHighlights": {
+                    "type": "array",
+                    "method": "generate",
+                    "items": {"type": "string"},
+                    "description": "Key points listed under 'The week in review'.",
+                },
+                "WeekAheadEvents": {
+                    "type": "array",
+                    "method": "generate",
+                    "items": {"type": "string"},
+                    "description": "Upcoming events listed under 'The week ahead'.",
+                },
+                "ThoughtOfWeekSummary": {
+                    "type": "string",
+                    "method": "generate",
+                    "description": "Two to four sentence summary of 'Thought of the week'.",
+                },
+                "FeaturedChartTopic": {
+                    "type": "string",
+                    "method": "extract",
+                    "description": "Title or topic of the featured chart section.",
+                },
+                "FinancialSummary": {
+                    "type": "string",
+                    "method": "generate",
+                    "description": (
+                        "Concise narrative of major market moves, rates, and "
+                        "cross-asset takeaways."
+                    ),
+                },
+                "RiskFlags": {
+                    "type": "array",
+                    "method": "generate",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Potential risks, caveats, missing values, or inconsistencies. "
+                        "Return an empty array when none are found."
+                    ),
+                },
+            }
+        },
+    }
+
+
 def ensure_finance_analyzer(
     client: ContentUnderstandingClient,
     analyzer_id: str,
@@ -460,6 +581,52 @@ def ensure_layout_figure_analyzer(
     )
 
     definition = build_layout_figure_analyzer_definition()
+    try:
+        poller = client.begin_create_analyzer(
+            analyzer_id=analyzer_id,
+            resource=definition,
+            allow_replace=True,
+        )
+        poll_long_running_operation(
+            poller=poller,
+            poll_seconds=poll_seconds,
+            timeout_seconds=timeout_seconds,
+            operation_name="analyzer create/update",
+        )
+    except HttpResponseError as error:
+        message = _message_from_http_error(error, "Failed to create/update analyzer.")
+        raise SystemExit(message) from error
+
+
+def ensure_finance_v3_analyzer(
+    client: ContentUnderstandingClient,
+    analyzer_id: str,
+    completion_model: str,
+    embedding_model: str,
+    poll_seconds: float,
+    timeout_seconds: int,
+) -> None:
+    if is_reserved_prebuilt_id(analyzer_id):
+        raise SystemExit(
+            "--ensure-finance-v3-analyzer requires a custom analyzer ID, not a prebuilt one. "
+            f"Use --analyzer {DEFAULT_FINANCE_V3_ANALYZER_ID} (or another custom ID)."
+        )
+
+    completion_model = normalize_model_name(completion_model)
+    embedding_model = normalize_optional_model_name(embedding_model)
+
+    if not completion_model:
+        raise SystemExit("Completion model cannot be empty for --ensure-finance-v3-analyzer.")
+
+    ensure_model_defaults(
+        client=client,
+        completion_model=completion_model,
+        embedding_model=embedding_model,
+        require_prebuilt_analyzer_embedding=True,
+        require_prebuilt_analyzer_completion_mini=True,
+    )
+
+    definition = build_finance_v3_analyzer_definition(completion_model, embedding_model)
     try:
         poller = client.begin_create_analyzer(
             analyzer_id=analyzer_id,
@@ -606,24 +773,146 @@ def write_outputs(file_path: Path, analyzer_id: str, result: dict[str, Any]) -> 
 
     return written
 
+
+def _format_value(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=True)
+
+
+def print_analyzer_summary(analyzer: dict[str, Any]) -> None:
+    analyzer_id = (
+        analyzer.get("analyzerId")
+        or analyzer.get("analyzer_id")
+        or analyzer.get("id")
+        or analyzer.get("name")
+        or "<unknown>"
+    )
+    description = analyzer.get("description")
+    base_analyzer = analyzer.get("baseAnalyzerId") or analyzer.get("base_analyzer_id")
+    models = analyzer.get("models") or {}
+    config = analyzer.get("config") or {}
+
+    field_schema = analyzer.get("fieldSchema") or analyzer.get("field_schema") or {}
+    fields = field_schema.get("fields") if isinstance(field_schema, dict) else None
+    field_names = sorted(fields.keys()) if isinstance(fields, dict) else []
+
+    print(f"Analyzer: {analyzer_id}")
+    if description:
+        print(f"  Description: {description}")
+    print(f"  Base analyzer: {base_analyzer or '<none>'}")
+
+    if models:
+        print("  Model mappings:")
+        for model_kind in sorted(models.keys()):
+            print(f"    {model_kind}: {_format_value(models[model_kind])}")
+    else:
+        print("  Model mappings: <none>")
+
+    if config:
+        print("  Config/customizations:")
+        for key in sorted(config.keys()):
+            print(f"    {key}: {_format_value(config[key])}")
+    else:
+        print("  Config/customizations: <none>")
+
+    if field_names:
+        print(f"  Field schema fields ({len(field_names)}): {', '.join(field_names)}")
+    else:
+        print("  Field schema fields: <none>")
+
+    print()
+
+
+def list_analyzers(client: ContentUnderstandingClient, include_prebuilt: bool) -> int:
+    if include_prebuilt:
+        print("Listing analyzers (including prebuilt)...")
+    else:
+        print("Listing custom analyzers...")
+    try:
+        analyzers = [_to_dict(item) for item in client.list_analyzers()]
+    except HttpResponseError as error:
+        message = _message_from_http_error(error, "Failed to list analyzers.")
+        raise SystemExit(message) from error
+
+    if not include_prebuilt:
+        filtered: list[dict[str, Any]] = []
+        for item in analyzers:
+            analyzer_id = str(
+                item.get("analyzerId")
+                or item.get("analyzer_id")
+                or item.get("id")
+                or item.get("name")
+                or ""
+            )
+            if analyzer_id.lower().startswith("prebuilt-"):
+                continue
+            filtered.append(item)
+        analyzers = filtered
+
+    if not analyzers:
+        if include_prebuilt:
+            print("No analyzers were returned by the service.")
+        else:
+            print("No custom analyzers were returned by the service.")
+        return 0
+
+    analyzers.sort(
+        key=lambda item: str(
+            item.get("analyzerId")
+            or item.get("analyzer_id")
+            or item.get("id")
+            or item.get("name")
+            or ""
+        ).lower()
+    )
+
+    print(f"Found {len(analyzers)} analyzer(s).")
+    print()
+    for analyzer in analyzers:
+        print_analyzer_summary(analyzer)
+    return 0
+
 def main() -> int:
     args = parse_args()
     endpoint = require_env("AZURE_CONTENT_UNDERSTANDING_ENDPOINT").rstrip("/")
-    input_file = ensure_data_file(args.file)
     credential = DefaultAzureCredential()
-    analyzer_id = normalize_analyzer_id(args.analyzer)
+
+    if args.list_analyzers:
+        print("Mode: list analyzers")
+        print("Auth: Entra (DefaultAzureCredential)")
+        with ContentUnderstandingClient(endpoint=endpoint, credential=credential, api_version=API_VERSION) as client:
+            return list_analyzers(client, include_prebuilt=args.include_prebuilt)
+
+    if not args.file:
+        raise SystemExit("A file is required unless --list-analyzers is specified.")
+
+    input_file = ensure_data_file(args.file)
+    analyzer_input = args.analyzer
+    if args.ensure_finance_v3_analyzer and analyzer_input == "prebuilt-layout":
+        analyzer_input = DEFAULT_FINANCE_V3_ANALYZER_ID
+    analyzer_id = normalize_analyzer_id(analyzer_input)
 
     print(f"Input: {input_file.name}")
     print(f"Analyzer: {analyzer_id}")
     print("Auth: Entra (DefaultAzureCredential)")
-    if analyzer_id != args.analyzer:
-        print(f"Normalized analyzer ID from '{args.analyzer}' to '{analyzer_id}'")
+    if analyzer_id != analyzer_input:
+        print(f"Normalized analyzer ID from '{analyzer_input}' to '{analyzer_id}'")
 
     with ContentUnderstandingClient(endpoint=endpoint, credential=credential, api_version=API_VERSION) as client:
-        if args.ensure_finance_analyzer and args.ensure_layout_figure_analyzer:
+        selected_bootstrap_count = sum(
+            int(flag)
+            for flag in (
+                args.ensure_finance_analyzer,
+                args.ensure_finance_v3_analyzer,
+                args.ensure_layout_figure_analyzer,
+            )
+        )
+        if selected_bootstrap_count > 1:
             raise SystemExit(
                 "Use only one bootstrap flag at a time: "
-                "--ensure-finance-analyzer or --ensure-layout-figure-analyzer."
+                "--ensure-finance-analyzer, --ensure-finance-v3-analyzer, "
+                "or --ensure-layout-figure-analyzer."
             )
 
         if args.ensure_finance_analyzer:
@@ -633,6 +922,20 @@ def main() -> int:
                 f"and embedding='{args.embedding_model}'"
             )
             ensure_finance_analyzer(
+                client=client,
+                analyzer_id=analyzer_id,
+                completion_model=args.completion_model,
+                embedding_model=args.embedding_model,
+                poll_seconds=args.poll_seconds,
+                timeout_seconds=args.timeout_seconds,
+            )
+        elif args.ensure_finance_v3_analyzer:
+            print(
+                "Ensuring weekly-market finance analyzer "
+                f"'{analyzer_id}' with completion='{args.completion_model}' "
+                f"and embedding='{args.embedding_model}'"
+            )
+            ensure_finance_v3_analyzer(
                 client=client,
                 analyzer_id=analyzer_id,
                 completion_model=args.completion_model,
